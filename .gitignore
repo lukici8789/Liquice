@@ -1,0 +1,12 @@
+node_modules/
+.grok/
+artifacts/
+dist/
+.vercel/
+.tanstack/
+.node_modules.lock
+android/.gradle/
+android/local.properties
+android/app/build/
+apk/*.apk
+*.log
