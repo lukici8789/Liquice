@@ -1,7 +1,9 @@
 package com.liquice.pool;
 
+import android.annotation.TargetApi;
 import android.app.AlertDialog;
 import android.content.Intent;
+import android.os.Build;
 import android.webkit.WebResourceError;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebResourceResponse;
@@ -37,6 +39,7 @@ public class MainActivity extends BridgeActivity {
         super.onCreate(savedInstanceState);
         getBridge().getWebView().setWebChromeClient(new LiquiceWebChromeClient(getBridge()));
         getBridge().setWebViewClient(new BridgeWebViewClient(getBridge()) {
+            @TargetApi(Build.VERSION_CODES.M)
             @Override
             public void onReceivedError(WebView webView, WebResourceRequest request, WebResourceError error) {
                 boolean isMainFrame = request.isForMainFrame();
@@ -52,6 +55,7 @@ public class MainActivity extends BridgeActivity {
                 super.onReceivedError(webView, request, error);
             }
 
+            @TargetApi(Build.VERSION_CODES.M)
             @Override
             public void onReceivedHttpError(
                 WebView webView,
@@ -100,6 +104,7 @@ public class MainActivity extends BridgeActivity {
                 LiquiceLog.info("WebView loading completed: " + webView.getUrl());
             }
 
+            @TargetApi(Build.VERSION_CODES.O)
             @Override
             public boolean onRenderProcessGone(WebView webView, RenderProcessGoneDetail detail) {
                 LiquiceLog.error(
