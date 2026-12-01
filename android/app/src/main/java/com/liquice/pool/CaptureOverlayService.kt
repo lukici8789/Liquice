@@ -35,9 +35,16 @@ import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.core.app.NotificationCompat
+import com.liquice.pool.vision.Point
+import com.liquice.pool.vision.PixelFrame
+import com.liquice.pool.vision.Rgb
+import com.liquice.pool.vision.VisionConfiguration
+import com.liquice.pool.vision.VisionPipeline
+import com.liquice.pool.vision.VisionPipelineResult
 import org.json.JSONArray
 import org.json.JSONObject
-import java.io.ByteArrayOutputStream
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.max
 import kotlin.math.min
 
@@ -47,6 +54,13 @@ class CaptureOverlayService : Service() {
     private var imageReader: ImageReader? = null
     private var captureThread: HandlerThread? = null
     private var captureHandler: Handler? = null
+    private var visionExecutor: java.util.concurrent.ExecutorService? = null
+    private var visionPipeline: VisionPipeline? = null
+    private val processingFrame = AtomicBoolean(false)
+    @Volatile
+    private var acceptingFrames = false
+    @Volatile
+    private var missingConfigurationLogged = false
     private var windowManager: WindowManager? = null
     private var guideView: GuideOverlayView? = null
     private var controlsView: View? = null
@@ -86,6 +100,9 @@ class CaptureOverlayService : Service() {
             startProjection(resultCode, resultData)
             attachOverlay()
             markActive(true)
+            LiquiceLog.info(
+                "Capture service started; native vision configured=${visionConfiguration != null}"
+            )
             LiquiceOverlayPlugin.reportCaptureStart(startRequestId, true)
             startRequestId = null
         } catch (error: Exception) {
@@ -172,6 +189,10 @@ class CaptureOverlayService : Service() {
         thread.start()
         captureThread = thread
         captureHandler = Handler(thread.looper)
+        visionExecutor = Executors.newSingleThreadExecutor { runnable ->
+            Thread(runnable, "LiquiceNativeVision").apply { isDaemon = true }
+        }
+        acceptingFrames = true
         val reader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
         imageReader = reader
         reader.setOnImageAvailableListener({ source -> onFrame(source) }, captureHandler)
@@ -194,6 +215,7 @@ class CaptureOverlayService : Service() {
     }
 
     private fun onFrame(reader: ImageReader) {
+        if (!acceptingFrames) return
         val now = SystemClock.elapsedRealtimeNanos()
         val image = try {
             reader.acquireLatestImage()
@@ -205,26 +227,98 @@ class CaptureOverlayService : Service() {
             image.close()
             return
         }
-        if (now - lastFrameNs < FRAME_INTERVAL_NS) {
+        if (now - lastFrameNs < FRAME_INTERVAL_NS || !processingFrame.compareAndSet(false, true)) {
             image.close()
             return
         }
         lastFrameNs = now
-        if ((frameId + 1L) % 60L == 0L) {
-            LiquiceLog.info("ImageReader frame received; frameId=${frameId + 1L}")
-        }
+        val currentFrameId = ++frameId
+        val captureTimestampMs = now / 1_000_000L
+        LiquiceLog.info("Native vision frame received; frameId=$currentFrameId")
+        var bitmap: Bitmap? = null
+        var processingSubmitted = false
         try {
-            val bitmap = image.toBitmap()
-            val output = ByteArrayOutputStream()
-            bitmap.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, output)
-            bitmap.recycle()
+            bitmap = image.toBitmap()
+            val pixels = IntArray(bitmap.width * bitmap.height)
+            bitmap.getPixels(pixels, 0, bitmap.width, 0, 0, bitmap.width, bitmap.height)
+            val pixelFrame = PixelFrame(bitmap.width, bitmap.height, pixels)
+            val configuration = visionConfiguration
+            val executor = visionExecutor
+            if (configuration != null && executor != null) {
+                executor.execute {
+                    try {
+                        val pipeline = visionPipeline ?: VisionPipeline(configuration).also {
+                            visionPipeline = it
+                        }
+                        visionConfiguration?.let(pipeline::configure)
+                        val result = pipeline.process(currentFrameId, captureTimestampMs, pixelFrame)
+                        if (result != null && acceptingFrames) {
+                            LiquiceLog.info(
+                                "Native vision frame processed; frameId=$currentFrameId " +
+                                    "objectsDetected=${result.vision.balls.size} " +
+                                    "processMs=${"%.2f".format(java.util.Locale.US, result.vision.processMs)}"
+                            )
+                            publishNativePrediction(result, pixelFrame.width, pixelFrame.height)
+                            LiquiceOverlayPlugin.publishNativeVision(
+                                currentFrameId,
+                                captureTimestampMs,
+                                result.vision.processMs,
+                                result.vision.balls.size,
+                                result.prediction.status.name.lowercase(java.util.Locale.ROOT),
+                                result.prediction.reason.name.lowercase(java.util.Locale.ROOT).replace('_', '-'),
+                            )
+                        }
+                    } catch (error: Exception) {
+                        LiquiceLog.error("Native vision engine failed for frameId=$currentFrameId", error)
+                    } finally {
+                        processingFrame.set(false)
+                    }
+                }
+                processingSubmitted = true
+                missingConfigurationLogged = false
+            } else if (configuration == null && !missingConfigurationLogged) {
+                LiquiceLog.warn("Native vision is waiting for a valid table calibration")
+                missingConfigurationLogged = true
+            }
+
+            val output = java.io.ByteArrayOutputStream()
+            if (!bitmap.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, output)) {
+                throw IllegalStateException("Captured frame preview could not be encoded.")
+            }
             val dataUrl = LiquiceOverlayPlugin.encodeJpeg(output.toByteArray())
-            LiquiceOverlayPlugin.publishFrame(dataUrl, ++frameId, SystemClock.elapsedRealtime())
+            LiquiceOverlayPlugin.publishFrame(dataUrl, currentFrameId, captureTimestampMs)
         } catch (error: Exception) {
-            LiquiceLog.error("Could not encode a captured frame", error)
+            LiquiceLog.error("Could not convert a captured frame", error)
         } finally {
+            bitmap?.recycle()
             image.close()
+            if (!processingSubmitted) processingFrame.set(false)
         }
+    }
+
+    private fun publishNativePrediction(result: VisionPipelineResult, width: Int, height: Int) {
+        val geometry = result.screenGeometry
+        val json = if (geometry == null) {
+            null
+        } else {
+            fun points(values: List<Point>?) = values?.let { points ->
+                JSONArray().also { array ->
+                    points.forEach { point ->
+                        array.put(JSONObject().put("x", point.x / width).put("y", point.y / height))
+                    }
+                }
+            }
+            JSONObject()
+                .put("cuePath", points(geometry.cuePath))
+                .put("objectPath", points(geometry.objectPath))
+                .put(
+                    "contact",
+                    geometry.contact?.let { JSONObject().put("x", it.x / width).put("y", it.y / height) },
+                )
+                .put("held", result.prediction.status.name == "HELD")
+                .toString()
+        }
+        guideView?.post { guideView?.setGeometry(json) }
     }
 
     private fun Image.toBitmap(): Bitmap {
@@ -421,6 +515,7 @@ class CaptureOverlayService : Service() {
 
     override fun onDestroy() {
         LiquiceLog.info("CaptureOverlayService onDestroy")
+        acceptingFrames = false
         markActive(false)
         removeOverlayView(controlsView, "Floating controls")
         removeOverlayView(guideView, "Guide window")
@@ -429,25 +524,47 @@ class CaptureOverlayService : Service() {
         virtualDisplay?.release()
         if (virtualDisplay != null) LiquiceLog.info("VirtualDisplay released")
         virtualDisplay = null
-        imageReader?.setOnImageAvailableListener(null, null)
-        imageReader?.close()
-        if (imageReader != null) LiquiceLog.info("ImageReader closed")
+        val reader = imageReader
+        reader?.setOnImageAvailableListener(null, null)
         imageReader = null
+        val thread = captureThread
+        val handler = captureHandler
+        if (reader != null) {
+            val closeReader = Runnable {
+                try {
+                    reader.close()
+                    LiquiceLog.info("ImageReader closed")
+                } catch (error: Exception) {
+                    LiquiceLog.error("ImageReader could not be closed cleanly", error)
+                } finally {
+                    thread?.quitSafely()
+                }
+            }
+            if (handler == null || !handler.post(closeReader)) {
+                closeReader.run()
+            }
+        } else {
+            thread?.quitSafely()
+        }
+        captureThread = null
+        captureHandler = null
+        visionExecutor?.shutdownNow()
+        visionExecutor = null
+        visionPipeline = null
         projection?.let {
             LiquiceLog.info("Stopping MediaProjection during service shutdown")
             it.stop()
         }
         projection = null
-        captureThread?.quitSafely()
-        captureThread = null
-        captureHandler = null
         detach(this)
+        serviceDestroyCount++
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
             stopForeground(STOP_FOREGROUND_REMOVE)
         } else {
             @Suppress("DEPRECATION")
             stopForeground(true)
         }
+        LiquiceLog.info("Capture service stopped; capture resource cleanup dispatched")
         LiquiceLog.info("CaptureOverlayService onDestroy complete")
         super.onDestroy()
     }
@@ -567,6 +684,12 @@ class CaptureOverlayService : Service() {
         private var hostVisible = true
         @Volatile
         private var active = false
+        @Volatile
+        private var visionConfiguration: VisionConfiguration? = null
+        @Volatile
+        private var serviceCreateCount = 0L
+        @Volatile
+        private var serviceDestroyCount = 0L
 
         fun attach(instance: CaptureOverlayService) {
             service = instance
@@ -586,6 +709,18 @@ class CaptureOverlayService : Service() {
         }
 
         fun isRunning(): Boolean = active
+
+        fun updateVisionConfiguration(configuration: VisionConfiguration) {
+            visionConfiguration = configuration
+            service?.let { current ->
+                current.missingConfigurationLogged = false
+                current.guideView?.post { current.guideView?.setGeometry(null) }
+            }
+        }
+
+        fun isAttached(): Boolean = service != null
+
+        fun lifecycleCounts(): LongArray = longArrayOf(serviceCreateCount, serviceDestroyCount)
 
         private fun markActive(value: Boolean) {
             active = value
@@ -612,6 +747,7 @@ class CaptureOverlayService : Service() {
         super.onCreate()
         LiquiceLog.initialize(this)
         attach(this)
+        serviceCreateCount++
         LiquiceLog.info("CaptureOverlayService onCreate; foreground capture service attached")
     }
 }

@@ -206,6 +206,7 @@ export function PoolApp() {
     let screenTimestampOffset: number | null = null;
     let screenCaptureTs = performance.now();
     let frameListener: { remove: () => Promise<void> } | null = null;
+    let nativeVisionListener: { remove: () => Promise<void> } | null = null;
     let nativeGuideErrorShown = false;
 
     if (isAndroidNative) {
@@ -228,6 +229,33 @@ export function PoolApp() {
           console.error("[Liquice] Android screen-frame listener failed.", error);
           setCameraError("Android screen capture events could not be connected.");
         });
+      void liquiceOverlay
+        .addListener("nativeVision", (event) => {
+          if (readRef.current.source !== "screen") return;
+          const now = performance.now();
+          const rt = runtime.current;
+          rt.visionMeter.mark(now);
+          rt.frameAge.push(Math.max(0, now - (event.captureTimestampMs + (screenTimestampOffset ?? 0))));
+          uiRef.current = {
+            ...uiRef.current,
+            prediction: {
+              ...EMPTY_PREDICTION,
+              status: event.predictionStatus,
+              reason: event.predictionReason,
+              frameId: event.frameId,
+            },
+            processMs: event.processMs,
+            ballCount: event.objectCount,
+          };
+        })
+        .then((listener) => {
+          if (stopped) void listener.remove();
+          else nativeVisionListener = listener;
+        })
+        .catch((error: unknown) => {
+          console.error("[Liquice] Native vision result listener failed.", error);
+          setCameraError("Android native vision results could not be connected.");
+        });
       screenImage.onload = () => {
         if (readRef.current.source !== "screen" || document.visibilityState !== "hidden") return;
         const w = Math.max(1, scene.width);
@@ -243,6 +271,7 @@ export function PoolApp() {
         const now = performance.now();
         runtime.current.sourceMeter.mark(now);
         runtime.current.cameraFresh = false;
+        if (isAndroidNative) return;
         if (!runtime.current.workerBusy) {
           grabScreenFrame?.(screenCaptureTs);
         } else if (!runtime.current.dropNoted) {
@@ -649,6 +678,11 @@ export function PoolApp() {
           console.error("[LIQUICE] Android screen-frame listener cleanup failed.", error);
         });
       }
+      if (nativeVisionListener) {
+        void nativeVisionListener.remove().catch((error: unknown) => {
+          console.error("[LIQUICE] Android native vision listener cleanup failed.", error);
+        });
+      }
       stopStream(video);
     };
   }, []);
@@ -691,6 +725,25 @@ export function PoolApp() {
   }, [mode]);
 
   const profile = store ? activeProfile(store) : null;
+  useEffect(() => {
+    if (!isAndroidNative || !profile || !isValidQuad(profile.corners)) return;
+    const timer = window.setTimeout(() => {
+      void liquiceOverlay
+        .setVisionCalibration({
+          corners: profile.corners,
+          felt: profile.felt ?? runtime.current.felt,
+          pockets: profile.pockets,
+        })
+        .catch((error: unknown) => {
+          console.error("[LIQUICE] Native vision calibration could not be synchronized.", error);
+          reportAndroidDiagnostic("Native vision calibration synchronization failed");
+          if (readRef.current.source === "screen") {
+            setCameraError("Android native vision needs a valid table calibration.");
+          }
+        });
+    }, 120);
+    return () => window.clearTimeout(timer);
+  }, [profile]);
   const recalc =
     profile && viewport.w > 0
       ? needsRecalibration(profile, screenInfo(viewport.w, viewport.h))
@@ -833,6 +886,15 @@ export function PoolApp() {
         setCameraError("Allow LIQUICE POOL to display over other apps to use the floating guide.");
         return;
       }
+      if (!profile || !isValidQuad(profile.corners)) {
+        setCameraError("Set a valid table calibration before starting native vision.");
+        return;
+      }
+      await liquiceOverlay.setVisionCalibration({
+        corners: profile.corners,
+        felt: profile.felt ?? runtime.current.felt,
+        pockets: profile.pockets,
+      });
       const result = await liquiceOverlay.startCapture();
       if (!result.granted) {
         setCameraError(

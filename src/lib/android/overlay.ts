@@ -1,4 +1,5 @@
 import { Capacitor, registerPlugin, type PluginListenerHandle } from "@capacitor/core";
+import type { Reason } from "../pool/types";
 
 export type ScreenFrame = {
   dataUrl: string;
@@ -13,6 +14,15 @@ export type NativeGuidePath = {
   held: boolean;
 };
 
+export type NativeVisionResult = {
+  frameId: number;
+  captureTimestampMs: number;
+  processMs: number;
+  objectCount: number;
+  predictionStatus: "valid" | "held" | "hidden";
+  predictionReason: Reason;
+};
+
 type LiquiceOverlayPlugin = {
   exportDiagnostics(): Promise<void>;
   logDiagnostic(options: { message: string }): Promise<void>;
@@ -21,9 +31,15 @@ type LiquiceOverlayPlugin = {
   startCapture(): Promise<{ granted: boolean; reason?: string }>;
   stopCapture(): Promise<void>;
   setGuides(options: { geometry: NativeGuidePath | null }): Promise<void>;
+  setVisionCalibration(options: {
+    corners: { x: number; y: number }[];
+    felt: { r: number; g: number; b: number };
+    pockets: { x: number; y: number }[];
+  }): Promise<void>;
+  addListener(eventName: "screenFrame", listener: (event: ScreenFrame) => void): Promise<PluginListenerHandle>;
   addListener(
-    eventName: "screenFrame",
-    listener: (event: ScreenFrame) => void,
+    eventName: "nativeVision",
+    listener: (event: NativeVisionResult) => void,
   ): Promise<PluginListenerHandle>;
 };
 

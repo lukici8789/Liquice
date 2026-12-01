@@ -16,6 +16,10 @@ import com.getcapacitor.PluginMethod
 import com.getcapacitor.annotation.ActivityCallback
 import com.getcapacitor.annotation.CapacitorPlugin
 import android.util.Base64
+import com.liquice.pool.vision.Point
+import com.liquice.pool.vision.Rgb
+import com.liquice.pool.vision.VisionConfiguration
+import com.liquice.pool.vision.isValidQuad
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 
@@ -153,6 +157,45 @@ class LiquiceOverlayPlugin : Plugin() {
         call.resolve()
     }
 
+    @PluginMethod
+    fun setVisionCalibration(call: PluginCall) {
+        val corners = readPoints(call.data.optJSONArray("corners"), expectedSize = 4)
+        val feltJson = call.data.optJSONObject("felt")
+        val pockets = readPoints(call.data.optJSONArray("pockets"), expectedSize = null)
+        val felt = feltJson?.let {
+            Rgb(
+                it.optDouble("r", Double.NaN),
+                it.optDouble("g", Double.NaN),
+                it.optDouble("b", Double.NaN),
+            )
+        }
+        if (
+            corners == null || corners.any { it.x !in 0.0..1.0 || it.y !in 0.0..1.0 } ||
+            !isValidQuad(corners) || pockets == null || felt == null ||
+            listOf(felt.r, felt.g, felt.b).any { !it.isFinite() || it !in 0.0..255.0 }
+        ) {
+            call.reject("Native vision calibration is invalid.")
+            return
+        }
+        CaptureOverlayService.updateVisionConfiguration(VisionConfiguration(corners, felt, pockets))
+        call.resolve()
+    }
+
+    private fun readPoints(array: org.json.JSONArray?, expectedSize: Int?): List<Point>? {
+        if (array == null || (expectedSize != null && array.length() != expectedSize)) return null
+        val points = ArrayList<Point>(array.length())
+        for (index in 0 until array.length()) {
+            val value = array.optJSONObject(index) ?: return null
+            val point = Point(
+                value.optDouble("x", Double.NaN),
+                value.optDouble("y", Double.NaN),
+            )
+            if (!point.x.isFinite() || !point.y.isFinite()) return null
+            points += point
+        }
+        return points
+    }
+
     private fun canDrawOverlays(): Boolean =
         Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(context)
 
@@ -198,6 +241,27 @@ class LiquiceOverlayPlugin : Plugin() {
                 .put("captureTimestampMs", timestampMs)
             plugin.activity.runOnUiThread {
                 plugin.notifyListeners("screenFrame", event)
+            }
+        }
+
+        fun publishNativeVision(
+            frameId: Long,
+            timestampMs: Long,
+            processMs: Double,
+            objectCount: Int,
+            predictionStatus: String,
+            predictionReason: String,
+        ) {
+            val plugin = instance ?: return
+            val event = JSObject()
+                .put("frameId", frameId)
+                .put("captureTimestampMs", timestampMs)
+                .put("processMs", processMs)
+                .put("objectCount", objectCount)
+                .put("predictionStatus", predictionStatus)
+                .put("predictionReason", predictionReason)
+            plugin.activity.runOnUiThread {
+                plugin.notifyListeners("nativeVision", event)
             }
         }
 
