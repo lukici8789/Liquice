@@ -66,10 +66,14 @@ jobs:
         working-directory: android
         run: ./gradlew --no-daemon :app:lintDebug
 
-      - name: Upload debug APK
+      - name: Upload Android validation outputs
         uses: actions/upload-artifact@v4
+        if: always()
         with:
-          name: liquice-android-debug
-          path: android/app/build/outputs/apk/debug/app-debug.apk
-          if-no-files-found: error
+          name: liquice-android-validation
+          path: |
+            android/app/build/outputs/apk/debug/app-debug.apk
+            android/app/build/reports/lint-results-debug.html
+            android/app/build/test-results/testDebugUnitTest/*.xml
+          if-no-files-found: warn
           retention-days: 14
