@@ -121,12 +121,19 @@ class CaptureOverlayService : Service() {
             Intent(this, CaptureOverlayService::class.java).setAction(ACTION_STOP),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
+        val exportIntent = PendingIntent.getActivity(
+            this,
+            2,
+            Intent(this, LogExportActivity::class.java),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
         val notification: Notification = NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_menu_view)
             .setContentTitle("LIQUICE POOL is capturing")
             .setContentText("Screen capture is active. Tap Stop to end this session.")
             .setOngoing(true)
             .addAction(android.R.drawable.ic_media_pause, "Stop", stopIntent)
+            .addAction(android.R.drawable.ic_menu_save, "Export logs", exportIntent)
             .build()
         if (Build.VERSION.SDK_INT >= 29) {
             startForeground(
@@ -168,6 +175,7 @@ class CaptureOverlayService : Service() {
         val reader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
         imageReader = reader
         reader.setOnImageAvailableListener({ source -> onFrame(source) }, captureHandler)
+        LiquiceLog.info("ImageReader created at ${width}x$height with maxImages=2")
         virtualDisplay = screenProjection.createVirtualDisplay(
             "LiquicePoolCapture",
             width,
@@ -177,7 +185,7 @@ class CaptureOverlayService : Service() {
             reader.surface,
             null,
             captureHandler,
-        )
+        ) ?: throw IllegalStateException("Android did not create the capture VirtualDisplay.")
         LiquiceLog.info("VirtualDisplay created at ${width}x$height; hostVisible=$hostVisible")
         if (hostVisible) {
             virtualDisplay?.setSurface(null)
@@ -186,7 +194,6 @@ class CaptureOverlayService : Service() {
     }
 
     private fun onFrame(reader: ImageReader) {
-        LiquiceLog.info("ImageReader frame arrived")
         val now = SystemClock.elapsedRealtimeNanos()
         val image = try {
             reader.acquireLatestImage()
@@ -203,6 +210,9 @@ class CaptureOverlayService : Service() {
             return
         }
         lastFrameNs = now
+        if ((frameId + 1L) % 60L == 0L) {
+            LiquiceLog.info("ImageReader frame received; frameId=${frameId + 1L}")
+        }
         try {
             val bitmap = image.toBitmap()
             val output = ByteArrayOutputStream()
@@ -412,14 +422,8 @@ class CaptureOverlayService : Service() {
     override fun onDestroy() {
         LiquiceLog.info("CaptureOverlayService onDestroy")
         markActive(false)
-        try {
-            controlsView?.let { windowManager?.removeView(it) }
-            if (controlsView != null) LiquiceLog.info("Floating controls removed")
-            guideView?.let { windowManager?.removeView(it) }
-            if (guideView != null) LiquiceLog.info("Guide window removed")
-        } catch (error: IllegalArgumentException) {
-            LiquiceLog.warn("An overlay view was already detached", error)
-        }
+        removeOverlayView(controlsView, "Floating controls")
+        removeOverlayView(guideView, "Guide window")
         controlsView = null
         guideView = null
         virtualDisplay?.release()
@@ -448,9 +452,26 @@ class CaptureOverlayService : Service() {
         super.onDestroy()
     }
 
+    private fun removeOverlayView(view: View?, label: String) {
+        if (view == null) return
+        try {
+            windowManager?.removeView(view)
+            LiquiceLog.info("$label removed")
+        } catch (error: IllegalArgumentException) {
+            LiquiceLog.warn("$label was already detached", error)
+        } catch (error: Exception) {
+            LiquiceLog.error("Could not remove $label", error)
+        }
+    }
+
     override fun onTaskRemoved(rootIntent: Intent?) {
         LiquiceLog.info("CaptureOverlayService onTaskRemoved; retaining foreground capture session")
         super.onTaskRemoved(rootIntent)
+    }
+
+    override fun onLowMemory() {
+        LiquiceLog.warn("Capture service received onLowMemory; retaining active projection")
+        super.onLowMemory()
     }
 
     class GuideOverlayView(context: Context) : View(context) {
@@ -589,6 +610,7 @@ class CaptureOverlayService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        LiquiceLog.initialize(this)
         attach(this)
         LiquiceLog.info("CaptureOverlayService onCreate; foreground capture service attached")
     }

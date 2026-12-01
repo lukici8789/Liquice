@@ -14,6 +14,8 @@ export type NativeGuidePath = {
 };
 
 type LiquiceOverlayPlugin = {
+  exportDiagnostics(): Promise<void>;
+  logDiagnostic(options: { message: string }): Promise<void>;
   logWebError(options: { message: string }): Promise<void>;
   requestOverlayPermission(): Promise<{ granted: boolean }>;
   startCapture(): Promise<{ granted: boolean; reason?: string }>;

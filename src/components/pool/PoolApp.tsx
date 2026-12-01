@@ -57,6 +57,13 @@ const EMPTY_PREDICTION: Prediction = {
   confidence: 0,
 };
 
+function reportAndroidDiagnostic(message: string) {
+  if (!isAndroidNative) return;
+  void liquiceOverlay.logDiagnostic({ message }).catch((error: unknown) => {
+    console.error("[LIQUICE] Android diagnostic event could not be persisted.", error);
+  });
+}
+
 function fmtMs(v: number | null): string {
   if (v === null || !Number.isFinite(v)) return "—";
   return v < 10 ? `${v.toFixed(1)} ms` : `${Math.round(v)} ms`;
@@ -140,7 +147,14 @@ export function PoolApp() {
     const next = recipe(prev);
     storeRef.current = next;
     setStore(next);
-    if (persist) localStorage.setItem(STORAGE_KEY, serializeStore(next));
+    if (persist) {
+      try {
+        localStorage.setItem(STORAGE_KEY, serializeStore(next));
+      } catch (error) {
+        console.error("[LIQUICE] Calibration could not be saved to local storage.", error);
+        setCameraError("Calibration changed in memory but could not be saved on this device.");
+      }
+    }
   }
 
   useEffect(() => {
@@ -152,9 +166,23 @@ export function PoolApp() {
     const screenImage = new Image();
 
     const screen = screenInfo(window.innerWidth, window.innerHeight);
-    const parsed = parseStore(localStorage.getItem(STORAGE_KEY) ?? "");
+    let storedCalibration = "";
+    try {
+      storedCalibration = localStorage.getItem(STORAGE_KEY) ?? "";
+    } catch (error) {
+      console.error("[LIQUICE] Calibration storage could not be read.", error);
+      setCameraError("Saved calibration could not be read. A temporary default grid is in use.");
+    }
+    const parsed = parseStore(storedCalibration);
     const initial = parsed ?? defaultStore(screen);
-    if (!parsed) localStorage.setItem(STORAGE_KEY, serializeStore(initial));
+    if (!parsed) {
+      try {
+        localStorage.setItem(STORAGE_KEY, serializeStore(initial));
+      } catch (error) {
+        console.error("[LIQUICE] Default calibration could not be stored.", error);
+        setCameraError("Calibration storage is unavailable. Changes will remain temporary.");
+      }
+    }
     storeRef.current = initial;
     setStore(initial);
     if (initial.profiles[0]?.felt) runtime.current.felt = { ...initial.profiles[0].felt };
@@ -162,10 +190,13 @@ export function PoolApp() {
     const analysis = document.createElement("canvas");
     const actx = analysis.getContext("2d", { willReadFrequently: true });
     let worker: Worker | null = null;
+    let processedWorkerFrames = 0;
     try {
       worker = new Worker(new URL("../../lib/pool/vision.worker.ts", import.meta.url), { type: "module" });
+      reportAndroidDiagnostic("Vision worker started");
     } catch (error) {
       console.error("[LIQUICE] Vision worker could not start; using the synchronous detector.", error);
+      reportAndroidDiagnostic("Vision worker failed to start; using synchronous detection");
       worker = null;
     }
 
@@ -181,6 +212,9 @@ export function PoolApp() {
       void liquiceOverlay
         .addListener("screenFrame", (frame) => {
           if (document.visibilityState !== "hidden") return;
+          if (frame.frameId % 60 === 0) {
+            reportAndroidDiagnostic(`Screen-frame event delivered to WebView; frameId=${frame.frameId}`);
+          }
           const receivedAt = performance.now();
           screenTimestampOffset ??= receivedAt - frame.captureTimestampMs;
           screenCaptureTs = frame.captureTimestampMs + screenTimestampOffset;
@@ -321,35 +355,41 @@ export function PoolApp() {
     };
 
     const runSync = (msg: VisionIn) => {
-      const data = new Uint8ClampedArray(msg.buffer);
-      const t0 = performance.now();
-      const balls = detectBalls({
-        data,
-        width: msg.width,
-        height: msg.height,
-        polygon: msg.polygon,
-        felt: msg.felt,
-      });
-      const cueIndex = selectCueBall(balls);
-      const aim =
-        cueIndex === null
-          ? null
-          : estimateCueAim(
-              data,
-              msg.width,
-              msg.height,
-              balls[cueIndex],
-              balls.filter((_, i) => i !== cueIndex),
-              msg.felt,
-            );
-      applyOut({
-        frameId: msg.frameId,
-        captureTs: msg.captureTs,
-        processMs: performance.now() - t0,
-        balls,
-        cueIndex,
-        aim,
-      });
+      try {
+        const data = new Uint8ClampedArray(msg.buffer);
+        const t0 = performance.now();
+        const balls = detectBalls({
+          data,
+          width: msg.width,
+          height: msg.height,
+          polygon: msg.polygon,
+          felt: msg.felt,
+        });
+        const cueIndex = selectCueBall(balls);
+        const aim =
+          cueIndex === null
+            ? null
+            : estimateCueAim(
+                data,
+                msg.width,
+                msg.height,
+                balls[cueIndex],
+                balls.filter((_, i) => i !== cueIndex),
+                msg.felt,
+              );
+        applyOut({
+          frameId: msg.frameId,
+          captureTs: msg.captureTs,
+          processMs: performance.now() - t0,
+          balls,
+          cueIndex,
+          aim,
+        });
+      } catch (error) {
+        console.error("[LIQUICE] Synchronous vision processing failed.", error);
+        reportAndroidDiagnostic("Synchronous vision processing failed");
+        setCameraError("Frame processing failed. LIQUICE will continue with the next frame.");
+      }
     };
 
     if (worker) {
@@ -357,10 +397,23 @@ export function PoolApp() {
         const rt = runtime.current;
         rt.workerBusy = false;
         rt.dropNoted = false;
-        applyOut(event.data);
+        try {
+          applyOut(event.data);
+        } catch (error) {
+          console.error("[LIQUICE] Vision result could not be applied.", error);
+          reportAndroidDiagnostic("Vision result could not be applied");
+          setCameraError("A vision result could not be applied. Processing will continue.");
+        }
+        processedWorkerFrames += 1;
+        if (processedWorkerFrames % 60 === 0) {
+          reportAndroidDiagnostic(
+            `Vision worker processed ${processedWorkerFrames} frames; latestFrameId=${event.data.frameId}`,
+          );
+        }
       };
       worker.onerror = (event) => {
         console.error("[LIQUICE] Vision worker failed; switching to the synchronous detector.", event.message);
+        reportAndroidDiagnostic("Vision worker failed; switching to synchronous detection");
         worker?.terminate();
         worker = null;
         runtime.current.workerBusy = false;
@@ -368,6 +421,7 @@ export function PoolApp() {
       };
       worker.onmessageerror = (event) => {
         console.error("[LIQUICE] Vision worker returned an unreadable message.", event);
+        reportAndroidDiagnostic("Vision worker message could not be decoded; switching to synchronous detection");
         worker?.terminate();
         worker = null;
         runtime.current.workerBusy = false;
@@ -378,12 +432,24 @@ export function PoolApp() {
     const submit = (msg: VisionIn) => {
       const rt = runtime.current;
       rt.workerBusy = true;
-      if (worker) worker.postMessage(msg, [msg.buffer]);
-      else {
-        runSync(msg);
-        rt.workerBusy = false;
-        rt.dropNoted = false;
+      if (worker) {
+        try {
+          worker.postMessage(msg, [msg.buffer]);
+          return;
+        } catch (error) {
+          console.error("[LIQUICE] Vision worker rejected a frame; switching to synchronous detection.", error);
+          reportAndroidDiagnostic("Vision worker rejected frame; switching to synchronous detection");
+          worker.terminate();
+          worker = null;
+          rt.workerBusy = false;
+          rt.dropNoted = false;
+          setCameraError("The vision worker rejected a frame. LIQUICE will retry with its built-in detector.");
+          return;
+        }
       }
+      runSync(msg);
+      rt.workerBusy = false;
+      rt.dropNoted = false;
     };
 
     const grab = (now: number) => {
@@ -1094,9 +1160,25 @@ export function PoolApp() {
           <div className="mx-auto max-w-2xl">
             <div className="flex items-start justify-between gap-3">
               <h2 className="font-display text-4xl text-ivory">Capture findings</h2>
-              <button type="button" className="chip chip-on" onClick={() => setFindings(false)}>
-                Close
-              </button>
+              <div className="flex flex-wrap gap-2">
+                {isAndroidNative && (
+                  <button
+                    type="button"
+                    className="chip"
+                    onClick={() => {
+                      void liquiceOverlay.exportDiagnostics().catch((error: unknown) => {
+                        console.error("[LIQUICE] Diagnostics export could not be opened.", error);
+                        setCameraError("LIQUICE diagnostics could not be exported.");
+                      });
+                    }}
+                  >
+                    Export logs
+                  </button>
+                )}
+                <button type="button" className="chip chip-on" onClick={() => setFindings(false)}>
+                  Close
+                </button>
+              </div>
             </div>
             <p className="mt-3 text-sm leading-relaxed text-muted">
               Android screen capture uses MediaProjection and requires your confirmation every session. LIQUICE keeps a foreground notification visible while capture is active; the movable guide controls can be minimized or stopped at any time.

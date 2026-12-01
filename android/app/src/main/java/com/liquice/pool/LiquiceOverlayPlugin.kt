@@ -38,6 +38,27 @@ class LiquiceOverlayPlugin : Plugin() {
     }
 
     @PluginMethod
+    fun logDiagnostic(call: PluginCall) {
+        val message = call.getString("message") ?: "JavaScript diagnostic without a message"
+        LiquiceLog.info("Web runtime: $message")
+        call.resolve()
+    }
+
+    @PluginMethod
+    fun exportDiagnostics(call: PluginCall) {
+        LiquiceLog.info("Diagnostics export launched from the LIQUICE UI")
+        try {
+            context.startActivity(
+                Intent(context, LogExportActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+            )
+            call.resolve()
+        } catch (error: Exception) {
+            LiquiceLog.error("Could not launch diagnostics export activity", error)
+            call.reject("Could not export LIQUICE diagnostics.", error)
+        }
+    }
+
+    @PluginMethod
     fun requestOverlayPermission(call: PluginCall) {
         LiquiceLog.info("Overlay permission requested; granted=${canDrawOverlays()}")
         if (canDrawOverlays()) {
@@ -168,6 +189,9 @@ class LiquiceOverlayPlugin : Plugin() {
 
         fun publishFrame(dataUrl: String, frameId: Long, timestampMs: Long) {
             val plugin = instance ?: return
+            if (frameId % 60L == 0L) {
+                LiquiceLog.info("Publishing captured frame to WebView; frameId=$frameId")
+            }
             val event = JSObject()
                 .put("dataUrl", dataUrl)
                 .put("frameId", frameId)

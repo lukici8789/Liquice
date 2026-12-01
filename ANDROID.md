@@ -48,7 +48,10 @@ Android 12+ pass-through rules); the floating controls remain touchable.
 ## Device diagnostics
 
 The app writes timestamped lifecycle, WebView, permission, projection, frame,
-and window changes with the `LIQUICE` log tag. To collect a clean device log:
+and window changes with the `LIQUICE` log tag and retains a bounded, rotating
+diagnostic log in app-private storage. Export it with **Capture → Export logs**
+or the **Export logs** action in the foreground-service notification (which
+remains available if the WebView is unusable). To collect a clean device log:
 
 ```sh
 adb devices
@@ -62,7 +65,8 @@ adb logcat -v time -s LIQUICE AndroidRuntime Capacitor Console chromium
 Keep the last command running while reproducing the issue, then stop it to
 preserve the captured sequence. JavaScript uncaught errors, rejected promises,
 and React render failures appear under `LIQUICE` as well as the WebView's
-console output.
+console output. Diagnostics contain lifecycle and processing metadata only;
+screen frames are never written to the log.
 
 Frames are downsampled to at most 960 pixels on their longest edge, JPEG
 encoded, and passed to the existing TypeScript vision worker. Capture delivery
