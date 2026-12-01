@@ -1,0 +1,53 @@
+diff --git a/android/web/index.html b/android/web/index.html
+index 3006861..be89c3b 100644
+--- a/android/web/index.html
++++ b/android/web/index.html
+@@ -9,10 +9,23 @@
+       content="Calibrate a billiard table and read the aiming line from the cloth."
+     />
+     <title>LIQUICE POOL</title>
++    <style>
++      html, body {
++        margin: 0;
++        height: 100%;
++        background: #14120e;
++        color: #f4efe6;
++        font: 16px/1.5 system-ui, sans-serif;
++      }
++      #root {
++        min-height: 100dvh;
++      }
++    </style>
+   </head>
+   <body>
+     <div id="root">
+       <main
++        id="liquice-loading"
+         style="min-height:100dvh;padding:2rem;background:#14120e;color:#f4efe6;font:16px/1.5 system-ui,sans-serif"
+       >
+         Loading LIQUICE POOL…
+@@ -31,7 +44,8 @@
+         var detail = document.createElement("pre");
+         detail.style.cssText = "white-space:pre-wrap;overflow-wrap:anywhere";
+         detail.textContent =
+-          event.message || "A required JavaScript or stylesheet asset failed to load.";
++          (event.message || "A required JavaScript or stylesheet asset failed to load.") +
++          (event.filename ? "\n" + event.filename + ":" + (event.lineno || 0) : "");
+         fallback.append(title, detail);
+         root.replaceChildren(fallback);
+       });
+@@ -47,6 +61,6 @@
+         root.replaceChildren(detail);
+       });
+     </script>
+-    <script type="module" src="../../src/android/main.tsx"></script>
++    <script type="module" src="./main.tsx"></script>
+   </body>
+ </html>
+/**
+ * Android Capacitor entry point.
+ * Kept inside the Vite root (android/web) so production asset paths resolve
+ * correctly under base: "./". The real application lives in src/android/main.tsx.
+ */
+import "../../src/android/main.tsx";
+---NEW FILE android/web/main.tsx---
