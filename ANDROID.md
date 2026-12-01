@@ -16,7 +16,9 @@ npm run build:android:debug
 `build:android:debug` writes `apk/Liquice-debug.apk`. Use JDK 17 or 21 with the
 Android SDK Platform 34 and Build Tools 34.0.0. Do not set `webDir` to
 `.vercel/output/static`; that directory contains server-rendered assets, not a
-standalone application document.
+standalone application document. The Android-only entry mounts the standalone
+`PoolApp` directly; it does not initialize the TanStack web router or its
+server-rendered/auth shell.
 
 ## Screen capture and overlay
 
@@ -37,6 +39,30 @@ MediaProjection requires user consent for every capture session. Android
 secure/DRM surfaces, some game content, and vendor policies may make portions
 of a screen unavailable. Capture stops when Android revokes the projection or
 the user stops the service.
+
+The foreground capture service is independent of the LIQUICE activity: pausing,
+stopping, or removing the activity task does not stop capture. The screen guide
+is a separate, non-touchable overlay window (with reduced window opacity for
+Android 12+ pass-through rules); the floating controls remain touchable.
+
+## Device diagnostics
+
+The app writes timestamped lifecycle, WebView, permission, projection, frame,
+and window changes with the `LIQUICE` log tag. To collect a clean device log:
+
+```sh
+adb devices
+adb logcat -c
+adb install -r apk/Liquice-debug.apk
+adb shell am force-stop com.liquice.pool
+adb shell monkey -p com.liquice.pool 1
+adb logcat -v time -s LIQUICE AndroidRuntime Capacitor Console chromium
+```
+
+Keep the last command running while reproducing the issue, then stop it to
+preserve the captured sequence. JavaScript uncaught errors, rejected promises,
+and React render failures appear under `LIQUICE` as well as the WebView's
+console output.
 
 Frames are downsampled to at most 960 pixels on their longest edge, JPEG
 encoded, and passed to the existing TypeScript vision worker. Capture delivery

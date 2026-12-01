@@ -55,29 +55,44 @@ class CaptureOverlayService : Service() {
     private var expanded = false
     private var frameId = 0L
     private var lastFrameNs = 0L
+    private var startRequestId: String? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        LiquiceLog.info("CaptureOverlayService onStartCommand action=${intent?.action} startId=$startId")
         if (intent?.action == ACTION_STOP) {
             stopSelf()
             return START_NOT_STICKY
         }
         if (intent?.action != ACTION_START) return START_NOT_STICKY
+        if (projection != null) {
+            LiquiceLog.warn("Ignoring duplicate capture start; the current MediaProjection remains active")
+            return START_NOT_STICKY
+        }
 
+        startRequestId = intent.getStringExtra(EXTRA_START_REQUEST_ID)
         val resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, android.app.Activity.RESULT_CANCELED)
         val resultData = getProjectionData(intent)
         if (resultCode != android.app.Activity.RESULT_OK || resultData == null) {
+            LiquiceLog.error("Capture service received an invalid MediaProjection result")
+            LiquiceOverlayPlugin.reportCaptureStart(startRequestId, false)
             stopSelf()
             return START_NOT_STICKY
         }
 
-        startForegroundCompat()
         try {
+            startForegroundCompat()
             startProjection(resultCode, resultData)
             attachOverlay()
+            markActive(true)
+            LiquiceOverlayPlugin.reportCaptureStart(startRequestId, true)
+            startRequestId = null
         } catch (error: Exception) {
-            android.util.Log.e(TAG, "Unable to initialize the capture overlay.", error)
+            markActive(false)
+            LiquiceLog.error("Unable to initialize the capture overlay", error)
+            LiquiceOverlayPlugin.reportCaptureStart(startRequestId, false)
+            startRequestId = null
             stopSelf()
         }
         return START_NOT_STICKY
@@ -93,6 +108,7 @@ class CaptureOverlayService : Service() {
     }
 
     private fun startForegroundCompat() {
+        LiquiceLog.info("Starting foreground service notification")
         val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             manager.createNotificationChannel(
@@ -121,18 +137,22 @@ class CaptureOverlayService : Service() {
         } else {
             startForeground(NOTIFICATION_ID, notification)
         }
+        LiquiceLog.info("Foreground service notification is active")
     }
 
     private fun startProjection(resultCode: Int, data: Intent) {
+        LiquiceLog.info("Creating MediaProjection with resultCode=$resultCode")
         val manager = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
         val screenProjection = manager.getMediaProjection(resultCode, data)
             ?: throw IllegalStateException("Android did not create a MediaProjection.")
         projection = screenProjection
         screenProjection.registerCallback(object : MediaProjection.Callback() {
             override fun onStop() {
+                LiquiceLog.warn("MediaProjection stop callback received")
                 stopSelf()
             }
         }, Handler(mainLooper))
+        LiquiceLog.info("MediaProjection created and stop callback registered")
 
         val metrics = DisplayMetrics()
         @Suppress("DEPRECATION")
@@ -158,15 +178,20 @@ class CaptureOverlayService : Service() {
             null,
             captureHandler,
         )
-        if (hostVisible) virtualDisplay?.setSurface(null)
+        LiquiceLog.info("VirtualDisplay created at ${width}x$height; hostVisible=$hostVisible")
+        if (hostVisible) {
+            virtualDisplay?.setSurface(null)
+            LiquiceLog.info("VirtualDisplay surface paused while LIQUICE is foregrounded")
+        }
     }
 
     private fun onFrame(reader: ImageReader) {
+        LiquiceLog.info("ImageReader frame arrived")
         val now = SystemClock.elapsedRealtimeNanos()
         val image = try {
             reader.acquireLatestImage()
         } catch (error: IllegalStateException) {
-            android.util.Log.w(TAG, "A captured frame was unavailable.", error)
+            LiquiceLog.warn("A captured frame was unavailable", error)
             null
         } ?: return
         if (hostVisible) {
@@ -186,7 +211,7 @@ class CaptureOverlayService : Service() {
             val dataUrl = LiquiceOverlayPlugin.encodeJpeg(output.toByteArray())
             LiquiceOverlayPlugin.publishFrame(dataUrl, ++frameId, SystemClock.elapsedRealtime())
         } catch (error: Exception) {
-            android.util.Log.e(TAG, "Could not encode a captured frame.", error)
+            LiquiceLog.error("Could not encode a captured frame", error)
         } finally {
             image.close()
         }
@@ -218,9 +243,7 @@ class CaptureOverlayService : Service() {
 
         val guide = GuideOverlayView(this)
         guideView = guide
-        manager.addView(
-            guide,
-            WindowManager.LayoutParams(
+        val guideParams = WindowManager.LayoutParams(
                 WindowManager.LayoutParams.MATCH_PARENT,
                 WindowManager.LayoutParams.MATCH_PARENT,
                 overlayWindowType(),
@@ -229,7 +252,14 @@ class CaptureOverlayService : Service() {
                     WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
                     WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
                 PixelFormat.TRANSLUCENT,
-            ).apply { gravity = Gravity.TOP or Gravity.START },
+            ).apply {
+                gravity = Gravity.TOP or Gravity.START
+                alpha = GUIDE_WINDOW_ALPHA
+            }
+        manager.addView(guide, guideParams)
+        LiquiceLog.info(
+            "Guide window attached; touchable=false focusable=false alpha=${guideParams.alpha} " +
+                "flags=${guideParams.flags}"
         )
         showControls()
     }
@@ -255,6 +285,10 @@ class CaptureOverlayService : Service() {
         }
         controlsParams = params
         manager.addView(panel, params)
+        LiquiceLog.info(
+            "Floating controls attached; touchable=true focusable=false expanded=$expanded " +
+                "flags=${params.flags}"
+        )
     }
 
     private fun createBubble(density: Float): View =
@@ -294,6 +328,7 @@ class CaptureOverlayService : Service() {
         container.addView(controlButton(if (guidesVisible) "Hide lines" else "Show lines", density) {
             guidesVisible = !guidesVisible
             guideView?.visibility = if (guidesVisible) View.VISIBLE else View.INVISIBLE
+            LiquiceLog.info("Prediction guide visibility changed; visible=$guidesVisible")
             expanded = true
             showControls()
         })
@@ -346,7 +381,7 @@ class CaptureOverlayService : Service() {
                         try {
                             windowManager?.updateViewLayout(controlsView, params)
                         } catch (error: IllegalArgumentException) {
-                            android.util.Log.w(TAG, "Overlay controls were removed during a drag.", error)
+                            LiquiceLog.warn("Overlay controls were removed during a drag", error)
                         }
                         return true
                     }
@@ -375,20 +410,29 @@ class CaptureOverlayService : Service() {
         }
 
     override fun onDestroy() {
+        LiquiceLog.info("CaptureOverlayService onDestroy")
+        markActive(false)
         try {
             controlsView?.let { windowManager?.removeView(it) }
+            if (controlsView != null) LiquiceLog.info("Floating controls removed")
             guideView?.let { windowManager?.removeView(it) }
+            if (guideView != null) LiquiceLog.info("Guide window removed")
         } catch (error: IllegalArgumentException) {
-            android.util.Log.w(TAG, "An overlay view was already detached.", error)
+            LiquiceLog.warn("An overlay view was already detached", error)
         }
         controlsView = null
         guideView = null
         virtualDisplay?.release()
+        if (virtualDisplay != null) LiquiceLog.info("VirtualDisplay released")
         virtualDisplay = null
         imageReader?.setOnImageAvailableListener(null, null)
         imageReader?.close()
+        if (imageReader != null) LiquiceLog.info("ImageReader closed")
         imageReader = null
-        projection?.stop()
+        projection?.let {
+            LiquiceLog.info("Stopping MediaProjection during service shutdown")
+            it.stop()
+        }
         projection = null
         captureThread?.quitSafely()
         captureThread = null
@@ -400,7 +444,13 @@ class CaptureOverlayService : Service() {
             @Suppress("DEPRECATION")
             stopForeground(true)
         }
+        LiquiceLog.info("CaptureOverlayService onDestroy complete")
         super.onDestroy()
+    }
+
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        LiquiceLog.info("CaptureOverlayService onTaskRemoved; retaining foreground capture session")
+        super.onTaskRemoved(rootIntent)
     }
 
     class GuideOverlayView(context: Context) : View(context) {
@@ -434,7 +484,7 @@ class CaptureOverlayService : Service() {
                 held = value.optBoolean("held", false)
                 invalidate()
             } catch (error: org.json.JSONException) {
-                android.util.Log.w(TAG, "Ignored invalid native guide geometry.", error)
+                LiquiceLog.warn("Ignored invalid native guide geometry", error)
             }
         }
 
@@ -482,17 +532,20 @@ class CaptureOverlayService : Service() {
         const val ACTION_STOP = "com.liquice.pool.action.STOP"
         const val EXTRA_RESULT_CODE = "projectionResultCode"
         const val EXTRA_RESULT_DATA = "projectionResultData"
-        private const val TAG = "LiquiceCapture"
+        const val EXTRA_START_REQUEST_ID = "captureStartRequestId"
         private const val CHANNEL_ID = "liquice_screen_capture"
         private const val NOTIFICATION_ID = 8412
         private const val CAPTURE_MAX_DIMENSION = 960
         private const val FRAME_INTERVAL_NS = 150_000_000L
         private const val JPEG_QUALITY = 58
+        private const val GUIDE_WINDOW_ALPHA = 0.7f
 
         @Volatile
         private var service: CaptureOverlayService? = null
         @Volatile
         private var hostVisible = true
+        @Volatile
+        private var active = false
 
         fun attach(instance: CaptureOverlayService) {
             service = instance
@@ -503,6 +556,7 @@ class CaptureOverlayService : Service() {
         }
 
         fun updateGuides(json: String?) {
+            LiquiceLog.info("Prediction guide update received; empty=${json == null}")
             service?.guideView?.post { service?.guideView?.setGeometry(json) }
         }
 
@@ -510,15 +564,24 @@ class CaptureOverlayService : Service() {
             updateGuides(null)
         }
 
+        fun isRunning(): Boolean = active
+
+        private fun markActive(value: Boolean) {
+            active = value
+            LiquiceLog.info("Capture session active=$value")
+        }
+
         @JvmStatic
         fun onHostVisibilityChanged(visible: Boolean) {
             hostVisible = visible
+            LiquiceLog.info("Capture host visibility changed; visible=$visible (service is not stopped)")
             val current = service ?: return
             current.captureHandler?.post {
                 try {
                     current.virtualDisplay?.setSurface(if (visible) null else current.imageReader?.surface)
+                    LiquiceLog.info("VirtualDisplay surface updated; visible=$visible")
                 } catch (error: IllegalStateException) {
-                    android.util.Log.w(TAG, "Capture surface changed after the session ended.", error)
+                    LiquiceLog.warn("Capture surface changed after the session ended", error)
                 }
             }
         }
@@ -527,5 +590,6 @@ class CaptureOverlayService : Service() {
     override fun onCreate() {
         super.onCreate()
         attach(this)
+        LiquiceLog.info("CaptureOverlayService onCreate; foreground capture service attached")
     }
 }

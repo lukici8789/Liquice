@@ -11,7 +11,42 @@
     <title>LIQUICE POOL</title>
   </head>
   <body>
-    <div id="root"></div>
+    <div id="root">
+      <main
+        style="min-height:100dvh;padding:2rem;background:#14120e;color:#f4efe6;font:16px/1.5 system-ui,sans-serif"
+      >
+        Loading LIQUICE POOL…
+      </main>
+    </div>
+    <script>
+      window.addEventListener("error", function (event) {
+        var root = document.getElementById("root");
+        if (!root || root.dataset.liquiceMounted === "true") return;
+        var fallback = document.createElement("main");
+        fallback.setAttribute("role", "alert");
+        fallback.style.cssText =
+          "min-height:100dvh;padding:2rem;background:#14120e;color:#f4efe6;font:16px/1.5 system-ui,sans-serif";
+        var title = document.createElement("h1");
+        title.textContent = "LIQUICE POOL could not load";
+        var detail = document.createElement("pre");
+        detail.style.cssText = "white-space:pre-wrap;overflow-wrap:anywhere";
+        detail.textContent =
+          event.message || "A required JavaScript or stylesheet asset failed to load.";
+        fallback.append(title, detail);
+        root.replaceChildren(fallback);
+      });
+      window.addEventListener("unhandledrejection", function (event) {
+        var root = document.getElementById("root");
+        if (!root || root.dataset.liquiceMounted === "true") return;
+        var detail = document.createElement("pre");
+        detail.setAttribute("role", "alert");
+        detail.style.cssText =
+          "min-height:100dvh;margin:0;padding:2rem;background:#14120e;color:#f4efe6;white-space:pre-wrap;overflow-wrap:anywhere";
+        detail.textContent =
+          "LIQUICE POOL initialization failed: " + String(event.reason);
+        root.replaceChildren(detail);
+      });
+    </script>
     <script type="module" src="../../src/android/main.tsx"></script>
   </body>
 </html>

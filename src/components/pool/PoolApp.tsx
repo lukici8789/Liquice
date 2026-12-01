@@ -81,6 +81,7 @@ export function PoolApp() {
   const [findings, setFindings] = useState(false);
   const [dirty, setDirty] = useState(false);
   const [cameraError, setCameraError] = useState<string | null>(null);
+  const [screenRequesting, setScreenRequesting] = useState(false);
   const [layout, setLayout] = useState<LayoutId>("straight");
   const [roll, setRoll] = useState(false);
   const [viewport, setViewport] = useState({ w: 0, h: 0 });
@@ -163,7 +164,8 @@ export function PoolApp() {
     let worker: Worker | null = null;
     try {
       worker = new Worker(new URL("../../lib/pool/vision.worker.ts", import.meta.url), { type: "module" });
-    } catch {
+    } catch (error) {
+      console.error("[LIQUICE] Vision worker could not start; using the synchronous detector.", error);
       worker = null;
     }
 
@@ -356,6 +358,20 @@ export function PoolApp() {
         rt.workerBusy = false;
         rt.dropNoted = false;
         applyOut(event.data);
+      };
+      worker.onerror = (event) => {
+        console.error("[LIQUICE] Vision worker failed; switching to the synchronous detector.", event.message);
+        worker?.terminate();
+        worker = null;
+        runtime.current.workerBusy = false;
+        setCameraError("The vision worker failed. LIQUICE is using its built-in detector.");
+      };
+      worker.onmessageerror = (event) => {
+        console.error("[LIQUICE] Vision worker returned an unreadable message.", event);
+        worker?.terminate();
+        worker = null;
+        runtime.current.workerBusy = false;
+        setCameraError("The vision worker returned invalid data. LIQUICE is using its built-in detector.");
       };
     }
 
@@ -562,13 +578,12 @@ export function PoolApp() {
       window.clearInterval(publish);
       worker?.terminate();
       if (rvfcId && video.cancelVideoFrameCallback) video.cancelVideoFrameCallback(rvfcId);
-      if (frameListener) void frameListener.remove();
-      stopStream(video);
-      if (isAndroidNative) {
-        void liquiceOverlay.stopCapture().catch((error: unknown) => {
-          console.error("[Liquice] Android screen capture cleanup failed.", error);
+      if (frameListener) {
+        void frameListener.remove().catch((error: unknown) => {
+          console.error("[LIQUICE] Android screen-frame listener cleanup failed.", error);
         });
       }
+      stopStream(video);
     };
   }, []);
 
@@ -687,7 +702,7 @@ export function PoolApp() {
       try {
         await liquiceOverlay.stopCapture();
       } catch (error) {
-        console.error("[Liquice] Could not stop Android screen capture.", error);
+        console.error("[LIQUICE] Could not stop Android screen capture.", error);
         setCameraError("Android screen capture could not be stopped.");
         return;
       }
@@ -705,7 +720,8 @@ export function PoolApp() {
       await video.play();
       setCameraError(null);
       setSource("camera");
-    } catch {
+    } catch (error) {
+      console.error("[LIQUICE] Camera could not be started.", error);
       setCameraError("Camera permission was denied. The optical bench is still available.");
       setSource("bench");
     }
@@ -717,7 +733,7 @@ export function PoolApp() {
       try {
         await liquiceOverlay.stopCapture();
       } catch (error) {
-        console.error("[Liquice] Could not stop Android screen capture.", error);
+        console.error("[LIQUICE] Could not stop Android screen capture.", error);
         setCameraError("Android screen capture could not be stopped.");
         return;
       }
@@ -734,15 +750,17 @@ export function PoolApp() {
         setSource("bench");
         setCameraError(null);
       } catch (error) {
-        console.error("[Liquice] Could not stop Android screen capture.", error);
+        console.error("[LIQUICE] Could not stop Android screen capture.", error);
         setCameraError("Android screen capture could not be stopped.");
       }
       return;
     }
+    if (screenRequesting) return;
     if (source === "camera" && videoRef.current) {
       stopStream(videoRef.current);
       setSource("bench");
     }
+    setScreenRequesting(true);
     try {
       const overlayPermission = await liquiceOverlay.requestOverlayPermission();
       if (!overlayPermission.granted) {
@@ -754,15 +772,21 @@ export function PoolApp() {
         setCameraError(
           result.reason === "overlay-permission-required"
             ? "Display-over-other-apps permission is required."
-            : "Screen capture was not started. Android requires your consent each session.",
+            : result.reason === "capture-request-pending"
+              ? "Screen capture is already being started."
+              : result.reason === "capture-service-start-failed"
+                ? "Android could not start the capture service. Check LIQUICE diagnostics."
+                : "Screen capture was not started. Android requires your consent each session.",
         );
         return;
       }
       setCameraError(null);
       setSource("screen");
     } catch (error) {
-      console.error("[Liquice] Android screen capture could not start.", error);
+      console.error("[LIQUICE] Android screen capture could not start.", error);
       setCameraError("Android screen capture could not start. Check the overlay and capture permissions.");
+    } finally {
+      setScreenRequesting(false);
     }
   }
 
@@ -832,7 +856,12 @@ export function PoolApp() {
             <Camera className="size-4" /> Camera
           </button>
           {isAndroidNative && (
-            <button type="button" className={source === "screen" ? "chip chip-on" : "chip"} onClick={useScreenCapture}>
+            <button
+              type="button"
+              className={source === "screen" ? "chip chip-on" : "chip"}
+              onClick={useScreenCapture}
+              disabled={screenRequesting}
+            >
               <ScanLine className="size-4" /> Screen
             </button>
           )}
