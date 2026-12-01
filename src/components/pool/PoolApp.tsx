@@ -163,7 +163,7 @@ export function PoolApp() {
     const overlay = overlayRef.current;
     const video = videoRef.current;
     if (!root || !scene || !overlay || !video) return;
-    const screenImage = new Image();
+    const effectRuntime = runtime.current;
 
     const screen = screenInfo(window.innerWidth, window.innerHeight);
     let storedCalibration = "";
@@ -202,40 +202,20 @@ export function PoolApp() {
 
     let stopped = false;
     let lastPaint = performance.now();
-    let grabScreenFrame: ((timestamp: number) => void) | null = null;
-    let screenTimestampOffset: number | null = null;
-    let screenCaptureTs = performance.now();
-    let frameListener: { remove: () => Promise<void> } | null = null;
+    let animationFrameId = 0;
     let nativeVisionListener: { remove: () => Promise<void> } | null = null;
     let nativeGuideErrorShown = false;
+    let canvasFailureReported = false;
 
     if (isAndroidNative) {
       void liquiceOverlay
-        .addListener("screenFrame", (frame) => {
-          if (document.visibilityState !== "hidden") return;
-          if (frame.frameId % 60 === 0) {
-            reportAndroidDiagnostic(`Screen-frame event delivered to WebView; frameId=${frame.frameId}`);
-          }
-          const receivedAt = performance.now();
-          screenTimestampOffset ??= receivedAt - frame.captureTimestampMs;
-          screenCaptureTs = frame.captureTimestampMs + screenTimestampOffset;
-          screenImage.src = frame.dataUrl;
-        })
-        .then((listener) => {
-          if (stopped) void listener.remove();
-          else frameListener = listener;
-        })
-        .catch((error: unknown) => {
-          console.error("[Liquice] Android screen-frame listener failed.", error);
-          setCameraError("Android screen capture events could not be connected.");
-        });
-      void liquiceOverlay
         .addListener("nativeVision", (event) => {
+          if (stopped) return;
           if (readRef.current.source !== "screen") return;
           const now = performance.now();
           const rt = runtime.current;
+          rt.sourceMeter.mark(now);
           rt.visionMeter.mark(now);
-          rt.frameAge.push(Math.max(0, now - (event.captureTimestampMs + (screenTimestampOffset ?? 0))));
           uiRef.current = {
             ...uiRef.current,
             prediction: {
@@ -256,29 +236,6 @@ export function PoolApp() {
           console.error("[Liquice] Native vision result listener failed.", error);
           setCameraError("Android native vision results could not be connected.");
         });
-      screenImage.onload = () => {
-        if (readRef.current.source !== "screen" || document.visibilityState !== "hidden") return;
-        const w = Math.max(1, scene.width);
-        const h = Math.max(1, scene.height);
-        const sctx = scene.getContext("2d");
-        if (!sctx) return;
-        const scale = Math.max(w / screenImage.naturalWidth, h / screenImage.naturalHeight);
-        const dw = screenImage.naturalWidth * scale;
-        const dh = screenImage.naturalHeight * scale;
-        sctx.fillStyle = "#14120e";
-        sctx.fillRect(0, 0, w, h);
-        sctx.drawImage(screenImage, (w - dw) / 2, (h - dh) / 2, dw, dh);
-        const now = performance.now();
-        runtime.current.sourceMeter.mark(now);
-        runtime.current.cameraFresh = false;
-        if (isAndroidNative) return;
-        if (!runtime.current.workerBusy) {
-          grabScreenFrame?.(screenCaptureTs);
-        } else if (!runtime.current.dropNoted) {
-          runtime.current.dropped += 1;
-          runtime.current.dropNoted = true;
-        }
-      };
     }
 
     const publishNativeGuides = (prediction: Prediction, toScreen: Homography | null) => {
@@ -424,6 +381,7 @@ export function PoolApp() {
     if (worker) {
       worker.onmessage = (event: MessageEvent<VisionOut>) => {
         const rt = runtime.current;
+        if (stopped) return;
         rt.workerBusy = false;
         rt.dropNoted = false;
         try {
@@ -441,6 +399,7 @@ export function PoolApp() {
         }
       };
       worker.onerror = (event) => {
+        if (stopped) return;
         console.error("[LIQUICE] Vision worker failed; switching to the synchronous detector.", event.message);
         reportAndroidDiagnostic("Vision worker failed; switching to synchronous detection");
         worker?.terminate();
@@ -449,6 +408,7 @@ export function PoolApp() {
         setCameraError("The vision worker failed. LIQUICE is using its built-in detector.");
       };
       worker.onmessageerror = (event) => {
+        if (stopped) return;
         console.error("[LIQUICE] Vision worker returned an unreadable message.", event);
         reportAndroidDiagnostic("Vision worker message could not be decoded; switching to synchronous detection");
         worker?.terminate();
@@ -541,92 +501,90 @@ export function PoolApp() {
         felt: rt.felt,
       });
     };
-    grabScreenFrame = grab;
-
     const paint = (now: number) => {
       if (stopped) return;
-      const rect = root.getBoundingClientRect();
-      const w = Math.max(1, Math.round(rect.width));
-      const h = Math.max(1, Math.round(rect.height));
-      if (scene.width !== w) scene.width = w;
-      if (scene.height !== h) scene.height = h;
-      if (overlay.width !== w) overlay.width = w;
-      if (overlay.height !== h) overlay.height = h;
-      const sctx = scene.getContext("2d");
-      const octx = overlay.getContext("2d");
-      if (!sctx || !octx) {
-        requestAnimationFrame(paint);
-        return;
-      }
-      const read = readRef.current;
-      const rt = runtime.current;
-      let produced = false;
-      if (read.source === "bench") {
-        advanceBench(benchRef.current, Math.min(0.05, (now - lastPaint) / 1000));
-        renderBench(sctx, w, h, benchRef.current);
-        rt.sourceMeter.mark(now);
-        produced = true;
-      } else if (
-        (read.source === "camera" && video.readyState >= 2) ||
-        (read.source === "screen" && screenImage.complete && screenImage.naturalWidth > 0)
-      ) {
-        const sourceImage = read.source === "screen" ? screenImage : video;
-        const vw = read.source === "screen" ? screenImage.naturalWidth : video.videoWidth || w;
-        const vh = read.source === "screen" ? screenImage.naturalHeight : video.videoHeight || h;
-        const cover = Math.max(w / vw, h / vh);
-        const dw = vw * cover;
-        const dh = vh * cover;
-        sctx.fillStyle = "#14120e";
-        sctx.fillRect(0, 0, w, h);
-        sctx.drawImage(sourceImage, (w - dw) / 2, (h - dh) / 2, dw, dh);
-        if (
-          rt.cameraFresh ||
-          (read.source === "camera" && !("requestVideoFrameCallback" in video))
-        ) {
-          if (read.source === "camera" && !("requestVideoFrameCallback" in video)) rt.sourceMeter.mark(now);
+      try {
+        const rect = root.getBoundingClientRect();
+        const w = Math.max(1, Math.round(rect.width));
+        const h = Math.max(1, Math.round(rect.height));
+        if (scene.width !== w) scene.width = w;
+        if (scene.height !== h) scene.height = h;
+        if (overlay.width !== w) overlay.width = w;
+        if (overlay.height !== h) overlay.height = h;
+        const sctx = scene.getContext("2d");
+        const octx = overlay.getContext("2d");
+        if (!sctx || !octx) throw new Error("LIQUICE canvas rendering contexts are unavailable.");
+        const read = readRef.current;
+        const rt = runtime.current;
+        let produced = false;
+        if (read.source === "bench") {
+          advanceBench(benchRef.current, Math.min(0.05, (now - lastPaint) / 1000));
+          renderBench(sctx, w, h, benchRef.current);
+          rt.sourceMeter.mark(now);
           produced = true;
+        } else if (read.source === "camera" && video.readyState >= 2) {
+          const vw = video.videoWidth || w;
+          const vh = video.videoHeight || h;
+          const cover = Math.max(w / vw, h / vh);
+          const dw = vw * cover;
+          const dh = vh * cover;
+          sctx.fillStyle = "#14120e";
+          sctx.fillRect(0, 0, w, h);
+          sctx.drawImage(video, (w - dw) / 2, (h - dh) / 2, dw, dh);
+          if (rt.cameraFresh || !("requestVideoFrameCallback" in video)) {
+            if (!("requestVideoFrameCallback" in video)) rt.sourceMeter.mark(now);
+            produced = true;
+          }
+        } else {
+          sctx.fillStyle = "#14120e";
+          sctx.fillRect(0, 0, w, h);
         }
-      } else {
-        sctx.fillStyle = "#14120e";
-        sctx.fillRect(0, 0, w, h);
-      }
-      lastPaint = now;
+        lastPaint = now;
 
-      if (produced) {
-        rt.cameraFresh = false;
-        if (!rt.workerBusy) {
-          grab(now);
-        } else if (!rt.dropNoted) {
-          rt.dropped += 1;
-          rt.dropNoted = true;
+        if (produced) {
+          rt.cameraFresh = false;
+          if (!rt.workerBusy) {
+            grab(now);
+          } else if (!rt.dropNoted) {
+            rt.dropped += 1;
+            rt.dropNoted = true;
+          }
         }
-      }
 
-      const stored = storeRef.current;
-      const profile = stored ? activeProfile(stored) : null;
-      const corners = profile
-        ? (profile.corners.map((c) => ({ x: c.x * w, y: c.y * h })) as Quad)
-        : null;
-      const map = corners && profile && isValidQuad(profile.corners) ? homographyFromQuad(corners) : null;
-      const tDraw = performance.now();
-      if (corners && profile) {
-        drawOverlay(octx, w, h, {
-          mode: read.mode,
-          cornersPx: corners,
-          toScreen: map?.toScreen ?? null,
-          rows: profile.rows,
-          cols: profile.cols,
-          prediction: uiRef.current.prediction,
-          diag: read.diagOn,
-          balls: uiRef.current.balls,
-        });
+        const stored = storeRef.current;
+        const profile = stored ? activeProfile(stored) : null;
+        const corners = profile
+          ? (profile.corners.map((c) => ({ x: c.x * w, y: c.y * h })) as Quad)
+          : null;
+        const map = corners && profile && isValidQuad(profile.corners) ? homographyFromQuad(corners) : null;
+        const tDraw = performance.now();
+        if (corners && profile) {
+          drawOverlay(octx, w, h, {
+            mode: read.mode,
+            cornersPx: corners,
+            toScreen: map?.toScreen ?? null,
+            rows: profile.rows,
+            cols: profile.cols,
+            prediction: uiRef.current.prediction,
+            diag: read.diagOn,
+            balls: uiRef.current.balls,
+          });
+        }
+        rt.overlayLatency.push(performance.now() - tDraw);
+        rt.overlayMeter.mark(now);
+      } catch (error) {
+        if (!canvasFailureReported) {
+          canvasFailureReported = true;
+          console.error("[LIQUICE] Canvas rendering failed; the animation loop will retry.", error);
+          reportAndroidDiagnostic("Canvas rendering failed; retrying animation loop");
+          setCameraError("Canvas rendering failed. LIQUICE is retrying the display.");
+        }
+      } finally {
+        if (!stopped) animationFrameId = requestAnimationFrame(paint);
       }
-      rt.overlayLatency.push(performance.now() - tDraw);
-      rt.overlayMeter.mark(now);
-      requestAnimationFrame(paint);
     };
 
-    requestAnimationFrame(paint);
+    animationFrameId = requestAnimationFrame(paint);
 
     let rvfcId = 0;
     const onVideoFrame = () => {
@@ -670,14 +628,12 @@ export function PoolApp() {
 
     return () => {
       stopped = true;
+      cancelAnimationFrame(animationFrameId);
       window.clearInterval(publish);
       worker?.terminate();
+      effectRuntime.workerBusy = false;
+      effectRuntime.meta.clear();
       if (rvfcId && video.cancelVideoFrameCallback) video.cancelVideoFrameCallback(rvfcId);
-      if (frameListener) {
-        void frameListener.remove().catch((error: unknown) => {
-          console.error("[LIQUICE] Android screen-frame listener cleanup failed.", error);
-        });
-      }
       if (nativeVisionListener) {
         void nativeVisionListener.remove().catch((error: unknown) => {
           console.error("[LIQUICE] Android native vision listener cleanup failed.", error);

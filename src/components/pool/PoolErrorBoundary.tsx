@@ -1,4 +1,5 @@
 import { Component, type ErrorInfo, type ReactNode } from "react";
+import { isAndroidNative, liquiceOverlay } from "@/lib/android/overlay";
 
 type Props = { children: ReactNode };
 type State = { error: Error | null };
@@ -64,6 +65,28 @@ export class PoolErrorBoundary extends Component<Props, State> {
           >
             Reload LIQUICE
           </button>
+          {isAndroidNative && (
+            <button
+              type="button"
+              onClick={() => {
+                void liquiceOverlay.exportDiagnostics().catch((error: unknown) => {
+                  console.error("[LIQUICE] Error-boundary diagnostics export failed.", error);
+                });
+              }}
+              style={{
+                minHeight: 44,
+                marginLeft: 8,
+                padding: "0 1rem",
+                border: "1px solid #d4a656",
+                borderRadius: 999,
+                background: "transparent",
+                color: "#f4efe6",
+                fontWeight: 700,
+              }}
+            >
+              Export diagnostics
+            </button>
+          )}
         </section>
       </main>
     );

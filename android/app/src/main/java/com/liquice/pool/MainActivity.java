@@ -133,6 +133,9 @@ public class MainActivity extends BridgeActivity {
         super.onResume();
         LiquiceLog.info("MainActivity onResume");
         CaptureOverlayService.onHostVisibilityChanged(true);
+        if (rendererGone && !recoveryDialogShown) {
+            runOnUiThread(() -> showWebViewRecoveryDialog("The WebView renderer stopped unexpectedly."));
+        }
     }
 
     @Override
@@ -154,6 +157,23 @@ public class MainActivity extends BridgeActivity {
         super.onDestroy();
     }
 
+    @Override
+    public void onTrimMemory(int level) {
+        Runtime runtime = Runtime.getRuntime();
+        LiquiceLog.warn(
+            "MainActivity memory pressure; trimLevel=" + level
+                + ", usedBytes=" + (runtime.totalMemory() - runtime.freeMemory())
+                + ", maxBytes=" + runtime.maxMemory()
+        );
+        super.onTrimMemory(level);
+    }
+
+    @Override
+    public void onLowMemory() {
+        LiquiceLog.error("MainActivity received onLowMemory");
+        super.onLowMemory();
+    }
+
     private void applyImmersiveMode() {
         getWindow().getDecorView().setSystemUiVisibility(
             android.view.View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
@@ -172,6 +192,7 @@ public class MainActivity extends BridgeActivity {
             .setCancelable(false)
             .setPositiveButton("Export logs", (dialog, which) -> {
                 LiquiceLog.info("Native WebView recovery dialog opened diagnostics export");
+                recoveryDialogShown = false;
                 startActivity(new Intent(this, LogExportActivity.class));
             })
             .setNegativeButton("Reload", (dialog, which) -> {

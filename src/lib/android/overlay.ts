@@ -1,12 +1,6 @@
 import { Capacitor, registerPlugin, type PluginListenerHandle } from "@capacitor/core";
 import type { Reason } from "../pool/types";
 
-export type ScreenFrame = {
-  dataUrl: string;
-  frameId: number;
-  captureTimestampMs: number;
-};
-
 export type NativeGuidePath = {
   cuePath: { x: number; y: number }[];
   objectPath: { x: number; y: number }[] | null;
@@ -36,7 +30,6 @@ type LiquiceOverlayPlugin = {
     felt: { r: number; g: number; b: number };
     pockets: { x: number; y: number }[];
   }): Promise<void>;
-  addListener(eventName: "screenFrame", listener: (event: ScreenFrame) => void): Promise<PluginListenerHandle>;
   addListener(
     eventName: "nativeVision",
     listener: (event: NativeVisionResult) => void,

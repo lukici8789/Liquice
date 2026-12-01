@@ -45,6 +45,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.max
 import kotlin.math.min
 
@@ -70,6 +71,9 @@ class CaptureOverlayService : Service() {
     private var frameId = 0L
     private var lastFrameNs = 0L
     private var startRequestId: String? = null
+    private val receivedFrameCount = AtomicLong()
+    private val droppedFrameCount = AtomicLong()
+    private val processedFrameCount = AtomicLong()
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -216,25 +220,35 @@ class CaptureOverlayService : Service() {
 
     private fun onFrame(reader: ImageReader) {
         if (!acceptingFrames) return
+        val receivedCount = receivedFrameCount.incrementAndGet()
         val now = SystemClock.elapsedRealtimeNanos()
         val image = try {
             reader.acquireLatestImage()
         } catch (error: IllegalStateException) {
-            LiquiceLog.warn("A captured frame was unavailable", error)
+            LiquiceLog.error("ImageReader could not acquire the latest capture frame", error)
             null
-        } ?: return
+        } ?: run {
+            droppedFrameCount.incrementAndGet()
+            logCaptureFrameStats(receivedCount)
+            return
+        }
         if (hostVisible) {
-            image.close()
+            droppedFrameCount.incrementAndGet()
+            closeImage(image)
+            logCaptureFrameStats(receivedCount)
             return
         }
         if (now - lastFrameNs < FRAME_INTERVAL_NS || !processingFrame.compareAndSet(false, true)) {
-            image.close()
+            droppedFrameCount.incrementAndGet()
+            closeImage(image)
+            logCaptureFrameStats(receivedCount)
             return
         }
         lastFrameNs = now
         val currentFrameId = ++frameId
         val captureTimestampMs = now / 1_000_000L
-        LiquiceLog.info("Native vision frame received; frameId=$currentFrameId")
+        val processStartedNs = SystemClock.elapsedRealtimeNanos()
+        logCaptureFrameStats(receivedCount)
         var bitmap: Bitmap? = null
         var processingSubmitted = false
         try {
@@ -253,11 +267,6 @@ class CaptureOverlayService : Service() {
                         visionConfiguration?.let(pipeline::configure)
                         val result = pipeline.process(currentFrameId, captureTimestampMs, pixelFrame)
                         if (result != null && acceptingFrames) {
-                            LiquiceLog.info(
-                                "Native vision frame processed; frameId=$currentFrameId " +
-                                    "objectsDetected=${result.vision.balls.size} " +
-                                    "processMs=${"%.2f".format(java.util.Locale.US, result.vision.processMs)}"
-                            )
                             publishNativePrediction(result, pixelFrame.width, pixelFrame.height)
                             LiquiceOverlayPlugin.publishNativeVision(
                                 currentFrameId,
@@ -270,7 +279,19 @@ class CaptureOverlayService : Service() {
                         }
                     } catch (error: Exception) {
                         LiquiceLog.error("Native vision engine failed for frameId=$currentFrameId", error)
+                    } catch (error: OutOfMemoryError) {
+                        LiquiceLog.error("Memory-related failure in native vision for frameId=$currentFrameId", error)
                     } finally {
+                        val processedCount = processedFrameCount.incrementAndGet()
+                        if (processedCount % FRAME_DIAGNOSTIC_INTERVAL == 0L) {
+                            val processMs =
+                                (SystemClock.elapsedRealtimeNanos() - processStartedNs) / 1_000_000.0
+                            LiquiceLog.info(
+                                "Native capture diagnostics; processedFrames=$processedCount " +
+                                    "droppedFrames=${droppedFrameCount.get()} latestFrameId=$currentFrameId " +
+                                    "processMs=${"%.2f".format(java.util.Locale.US, processMs)}"
+                            )
+                        }
                         processingFrame.set(false)
                     }
                 }
@@ -281,18 +302,34 @@ class CaptureOverlayService : Service() {
                 missingConfigurationLogged = true
             }
 
-            val output = java.io.ByteArrayOutputStream()
-            if (!bitmap.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, output)) {
-                throw IllegalStateException("Captured frame preview could not be encoded.")
-            }
-            val dataUrl = LiquiceOverlayPlugin.encodeJpeg(output.toByteArray())
-            LiquiceOverlayPlugin.publishFrame(dataUrl, currentFrameId, captureTimestampMs)
+        } catch (error: OutOfMemoryError) {
+            LiquiceLog.error("Memory-related failure while converting capture frameId=$currentFrameId", error)
         } catch (error: Exception) {
             LiquiceLog.error("Could not convert a captured frame", error)
         } finally {
             bitmap?.recycle()
+            try {
+                closeImage(image)
+            } finally {
+                if (!processingSubmitted) processingFrame.set(false)
+            }
+        }
+    }
+
+    private fun closeImage(image: Image) {
+        try {
             image.close()
-            if (!processingSubmitted) processingFrame.set(false)
+        } catch (error: Exception) {
+            LiquiceLog.error("ImageReader frame could not be released", error)
+        }
+    }
+
+    private fun logCaptureFrameStats(receivedCount: Long) {
+        if (receivedCount % FRAME_DIAGNOSTIC_INTERVAL == 0L) {
+            LiquiceLog.info(
+                "Capture frame diagnostics; receivedFrames=$receivedCount " +
+                    "droppedFrames=${droppedFrameCount.get()}"
+            )
         }
     }
 
@@ -326,13 +363,19 @@ class CaptureOverlayService : Service() {
         val pixelStride = plane.pixelStride
         val paddedWidth = width + (plane.rowStride - pixelStride * width) / pixelStride
         val padded = Bitmap.createBitmap(paddedWidth, height, Bitmap.Config.ARGB_8888)
-        val buffer = plane.buffer
-        buffer.rewind()
-        padded.copyPixelsFromBuffer(buffer)
-        if (paddedWidth == width) return padded
-        val cropped = Bitmap.createBitmap(padded, 0, 0, width, height)
-        padded.recycle()
-        return cropped
+        var keepPadded = false
+        try {
+            val buffer = plane.buffer
+            buffer.rewind()
+            padded.copyPixelsFromBuffer(buffer)
+            if (paddedWidth == width) {
+                keepPadded = true
+                return padded
+            }
+            return Bitmap.createBitmap(padded, 0, 0, width, height)
+        } finally {
+            if (!keepPadded) padded.recycle()
+        }
     }
 
     private fun attachOverlay() {
@@ -675,7 +718,7 @@ class CaptureOverlayService : Service() {
         private const val NOTIFICATION_ID = 8412
         private const val CAPTURE_MAX_DIMENSION = 960
         private const val FRAME_INTERVAL_NS = 150_000_000L
-        private const val JPEG_QUALITY = 58
+        private const val FRAME_DIAGNOSTIC_INTERVAL = 60L
         private const val GUIDE_WINDOW_ALPHA = 0.7f
 
         @Volatile

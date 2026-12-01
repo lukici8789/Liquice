@@ -15,7 +15,6 @@ import com.getcapacitor.PluginCall
 import com.getcapacitor.PluginMethod
 import com.getcapacitor.annotation.ActivityCallback
 import com.getcapacitor.annotation.CapacitorPlugin
-import android.util.Base64
 import com.liquice.pool.vision.Point
 import com.liquice.pool.vision.Rgb
 import com.liquice.pool.vision.VisionConfiguration
@@ -230,20 +229,6 @@ class LiquiceOverlayPlugin : Plugin() {
             call.resolve(result)
         }
 
-        fun publishFrame(dataUrl: String, frameId: Long, timestampMs: Long) {
-            val plugin = instance ?: return
-            if (frameId % 60L == 0L) {
-                LiquiceLog.info("Publishing captured frame to WebView; frameId=$frameId")
-            }
-            val event = JSObject()
-                .put("dataUrl", dataUrl)
-                .put("frameId", frameId)
-                .put("captureTimestampMs", timestampMs)
-            plugin.activity.runOnUiThread {
-                plugin.notifyListeners("screenFrame", event)
-            }
-        }
-
         fun publishNativeVision(
             frameId: Long,
             timestampMs: Long,
@@ -264,8 +249,5 @@ class LiquiceOverlayPlugin : Plugin() {
                 plugin.notifyListeners("nativeVision", event)
             }
         }
-
-        fun encodeJpeg(bytes: ByteArray): String =
-            "data:image/jpeg;base64," + Base64.encodeToString(bytes, Base64.NO_WRAP)
     }
 }
